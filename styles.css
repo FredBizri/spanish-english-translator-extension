@@ -1,11 +1,11 @@
 /* Spanish to English Translator Extension Styles */
 
-.spanish-sentence {
+.spanish-translatable {
   cursor: help;
   transition: text-decoration 0.2s ease;
 }
 
-.spanish-sentence.hovered {
+.spanish-translatable.hovered {
   text-decoration: underline;
   text-decoration-color: #4a90e2;
   text-decoration-thickness: 2px;

@@ -1,243 +1,209 @@
 // Spanish to English Translator Extension
-// Detects main body text and translates sentences on hover
+// Translates any visible text, paragraph, or link on hover
 
 (function() {
   'use strict';
 
   // Configuration
   const CONFIG = {
-    // Common selectors for main content
-    mainContentSelectors: [
-      'article',
-      'main',
-      '[role="main"]',
-      '.content',
-      '.post',
-      '.article',
-      '#content',
-      '#main-content',
-      'body' // fallback
-    ],
-    // Minimum sentence length to translate
-    minSentenceLength: 3,
+    // Minimum text length to translate
+    minTextLength: 3,
     // Translation API endpoint (MyMemory Translation API - free tier)
-    translationAPI: 'https://api.mymemory.translated.net/get'
+    translationAPI: 'https://api.mymemory.translated.net/get',
+    // Elements to skip (non-visible or system elements)
+    skipSelectors: [
+      'script',
+      'style',
+      'noscript',
+      'meta',
+      'head',
+      'title',
+      'link',
+      'svg',
+      'canvas',
+      'iframe',
+      'object',
+      'embed'
+    ],
+    // Elements that typically contain translatable text
+    textElementSelectors: [
+      'p', 'span', 'div', 'a', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+      'li', 'td', 'th', 'label', 'button', 'strong', 'em', 'b', 'i',
+      'blockquote', 'cite', 'q', 'abbr', 'time', 'mark', 'small',
+      'article', 'section', 'aside', 'header', 'footer', 'nav',
+      'figcaption', 'caption', 'summary', 'details'
+    ]
   };
 
   let translationPopup = null;
   let currentHoveredElement = null;
   let translationCache = new Map();
+  let hoverTimeout = null;
 
   // Initialize the extension
   function init() {
     // Wait for page to be fully loaded
     if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', processPage);
+      document.addEventListener('DOMContentLoaded', setupHoverListeners);
     } else {
-      processPage();
-    }
-  }
-
-  // Process the page to find main content and add hover listeners
-  function processPage() {
-    const mainContent = findMainContent();
-    if (!mainContent) {
-      console.log('Spanish Translator: Could not find main content');
-      return;
+      setupHoverListeners();
     }
 
-    // Process text nodes in the main content
-    processTextNodes(mainContent);
-    
     // Also handle dynamically added content
-    observeContentChanges(mainContent);
+    observeContentChanges();
   }
 
-  // Find the main content area of the page
-  function findMainContent() {
-    for (const selector of CONFIG.mainContentSelectors) {
-      const element = document.querySelector(selector);
-      if (element && element !== document.body) {
-        return element;
+  // Setup hover listeners using event delegation
+  function setupHoverListeners() {
+    // Use event delegation on document body to catch all hover events
+    document.addEventListener('mouseover', handleElementHover, true);
+    document.addEventListener('mouseout', handleElementLeave, true);
+  }
+
+  // Check if an element should be translatable
+  function isTranslatableElement(element) {
+    if (!element || element.nodeType !== Node.ELEMENT_NODE) {
+      return false;
+    }
+
+    // Skip if it's one of our own elements
+    if (element.classList && 
+        (element.classList.contains('translation-popup'))) {
+      return false;
+    }
+
+    // Skip script, style, and other non-visible elements
+    const tagName = element.tagName.toLowerCase();
+    if (CONFIG.skipSelectors.includes(tagName)) {
+      return false;
+    }
+
+    // Skip if element is hidden
+    const style = window.getComputedStyle(element);
+    if (style.display === 'none' || 
+        style.visibility === 'hidden' || 
+        style.opacity === '0') {
+      return false;
+    }
+
+    // Get text content (excluding child elements to avoid duplicates)
+    const text = getDirectTextContent(element);
+    const trimmedText = text.trim();
+
+    // Must have meaningful text content
+    if (!trimmedText || trimmedText.length < CONFIG.minTextLength) {
+      return false;
+    }
+
+    // Skip if element only contains whitespace or special characters
+    if (!/[a-zA-ZÀ-ÿ]/.test(trimmedText)) {
+      return false;
+    }
+
+    return true;
+  }
+
+  // Get direct text content of an element (excluding nested elements)
+  function getDirectTextContent(element) {
+    let text = '';
+    for (const node of element.childNodes) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        text += node.textContent;
       }
     }
-    return document.body;
+    return text.trim();
   }
 
-  // Process text nodes and wrap sentences
-  function processTextNodes(container) {
-    // Skip if container is already a spanish-sentence span
-    if (container.classList && container.classList.contains('spanish-sentence')) {
-      return;
-    }
-
-    const walker = document.createTreeWalker(
-      container,
-      NodeFilter.SHOW_TEXT,
-      {
-        acceptNode: function(node) {
-          // Skip script and style tags
-          const parent = node.parentElement;
-          if (!parent || parent.tagName === 'SCRIPT' || parent.tagName === 'STYLE') {
-            return NodeFilter.FILTER_REJECT;
-          }
-          // Skip if parent is already a spanish-sentence
-          if (parent.classList && parent.classList.contains('spanish-sentence')) {
-            return NodeFilter.FILTER_REJECT;
-          }
-          // Only process nodes with meaningful text
-          if (node.textContent.trim().length < CONFIG.minSentenceLength) {
-            return NodeFilter.FILTER_REJECT;
-          }
-          return NodeFilter.FILTER_ACCEPT;
-        }
-      }
-    );
-
-    const textNodes = [];
-    let node;
-    while (node = walker.nextNode()) {
-      textNodes.push(node);
-    }
-
-    // Process each text node
-    textNodes.forEach(textNode => {
-      wrapSentences(textNode);
-    });
-  }
-
-  // Wrap sentences in spans for hover detection
-  function wrapSentences(textNode) {
-    const text = textNode.textContent;
-    if (!text || text.trim().length === 0) return;
-
-    // Split text into sentences (Spanish sentence patterns)
-    const sentences = splitIntoSentences(text);
+  // Get full text content for translation (including nested text)
+  function getFullTextContent(element) {
+    // Clone the element to avoid modifying the original
+    const clone = element.cloneNode(true);
     
-    if (sentences.length <= 1) {
-      // Single sentence or no sentence breaks, wrap the whole thing
-      wrapTextNode(textNode, text);
+    // Remove script and style tags from clone
+    const scripts = clone.querySelectorAll('script, style');
+    scripts.forEach(el => el.remove());
+    
+    return clone.textContent.trim();
+  }
+
+  // Handle element hover
+  function handleElementHover(event) {
+    const element = event.target;
+
+    // Clear any existing timeout
+    if (hoverTimeout) {
+      clearTimeout(hoverTimeout);
+      hoverTimeout = null;
+    }
+
+    // Check if this element is translatable
+    if (!isTranslatableElement(element)) {
       return;
     }
 
-    // Create fragment with wrapped sentences
-    const fragment = document.createDocumentFragment();
-    const parent = textNode.parentNode;
-
-    sentences.forEach((sentence, index) => {
-      const trimmed = sentence.trim();
-      if (trimmed.length === 0) {
-        // Preserve whitespace
-        if (sentence.length > 0) {
-          fragment.appendChild(document.createTextNode(sentence));
-        }
+    // Add a small delay to avoid triggering on rapid mouse movements
+    hoverTimeout = setTimeout(async () => {
+      // Double-check element is still valid and hovered
+      if (!isTranslatableElement(element)) {
         return;
       }
 
-      const span = document.createElement('span');
-      span.className = 'spanish-sentence';
-      span.textContent = trimmed;
-      span.dataset.sentence = trimmed;
+      currentHoveredElement = element;
       
-      // Add hover listeners
-      span.addEventListener('mouseenter', handleSentenceHover);
-      span.addEventListener('mouseleave', handleSentenceLeave);
+      // Get the text to translate
+      const textToTranslate = getFullTextContent(element);
       
-      fragment.appendChild(span);
-      
-      // Add space after sentence if not last
-      if (index < sentences.length - 1) {
-        fragment.appendChild(document.createTextNode(' '));
+      if (!textToTranslate || textToTranslate.length < CONFIG.minTextLength) {
+        return;
       }
-    });
 
-    parent.replaceChild(fragment, textNode);
+      // Add visual indicator
+      element.classList.add('spanish-translatable', 'hovered');
+
+      // Check cache first
+      if (translationCache.has(textToTranslate)) {
+        showTranslationPopup(element, translationCache.get(textToTranslate));
+        return;
+      }
+
+      // Show loading state
+      showTranslationPopup(element, 'Translating...');
+
+      // Translate the text
+      try {
+        const translation = await translateText(textToTranslate);
+        translationCache.set(textToTranslate, translation);
+        
+        // Only show if still hovering over the same element
+        if (currentHoveredElement === element) {
+          showTranslationPopup(element, translation);
+        }
+      } catch (error) {
+        console.error('Translation error:', error);
+        if (currentHoveredElement === element) {
+          showTranslationPopup(element, 'Translation failed');
+        }
+      }
+    }, 150); // 150ms delay to reduce rapid triggers
   }
 
-  // Wrap a single text node
-  function wrapTextNode(textNode, text) {
-    const trimmed = text.trim();
-    if (trimmed.length < CONFIG.minSentenceLength) {
-      return; // Too short, skip
+  // Handle element leave
+  function handleElementLeave(event) {
+    const element = event.target;
+
+    // Clear hover timeout
+    if (hoverTimeout) {
+      clearTimeout(hoverTimeout);
+      hoverTimeout = null;
     }
 
-    const span = document.createElement('span');
-    span.className = 'spanish-sentence';
-    span.textContent = trimmed;
-    span.dataset.sentence = trimmed;
-    
-    span.addEventListener('mouseenter', handleSentenceHover);
-    span.addEventListener('mouseleave', handleSentenceLeave);
-    
-    textNode.parentNode.replaceChild(span, textNode);
-  }
-
-  // Split text into sentences (handles Spanish punctuation)
-  function splitIntoSentences(text) {
-    // Spanish sentence endings: . ! ? followed by space or end of string
-    // Also handle cases like "Dr." or "Sr." which shouldn't break sentences
-    const sentenceRegex = /([.!?]+[\s]+|[.!?]+$)/g;
-    const sentences = text.split(sentenceRegex);
-    
-    // Combine sentence with its punctuation
-    const result = [];
-    for (let i = 0; i < sentences.length; i += 2) {
-      const sentence = sentences[i] || '';
-      const punctuation = sentences[i + 1] || '';
-      if (sentence.trim().length > 0) {
-        result.push(sentence + punctuation);
-      } else if (punctuation.length > 0) {
-        result.push(punctuation);
-      }
-    }
-    
-    return result.length > 0 ? result : [text];
-  }
-
-  // Handle sentence hover
-  async function handleSentenceHover(event) {
-    const span = event.target;
-    if (!span.classList.contains('spanish-sentence')) return;
-
-    currentHoveredElement = span;
-    const sentence = span.dataset.sentence.trim();
-    
-    if (!sentence || sentence.length < CONFIG.minSentenceLength) return;
-
-    // Add underline
-    span.classList.add('hovered');
-
-    // Check cache first
-    if (translationCache.has(sentence)) {
-      showTranslationPopup(span, translationCache.get(sentence));
-      return;
+    // Remove visual indicator
+    if (element.classList) {
+      element.classList.remove('hovered');
     }
 
-    // Show loading state
-    showTranslationPopup(span, 'Translating...');
-
-    // Translate the sentence
-    try {
-      const translation = await translateText(sentence);
-      translationCache.set(sentence, translation);
-      
-      // Only show if still hovering over the same element
-      if (currentHoveredElement === span) {
-        showTranslationPopup(span, translation);
-      }
-    } catch (error) {
-      console.error('Translation error:', error);
-      if (currentHoveredElement === span) {
-        showTranslationPopup(span, 'Translation failed');
-      }
-    }
-  }
-
-  // Handle sentence leave
-  function handleSentenceLeave(event) {
-    const span = event.target;
-    if (span.classList.contains('spanish-sentence')) {
-      span.classList.remove('hovered');
+    // Check if we're leaving the current hovered element
+    if (currentHoveredElement === element) {
       currentHoveredElement = null;
       hideTranslationPopup();
     }
@@ -314,58 +280,15 @@
   }
 
   // Observe content changes for dynamically added content
-  function observeContentChanges(container) {
-    let isProcessing = false; // Flag to prevent infinite loops
-
+  function observeContentChanges() {
+    // No need to do anything special - event delegation handles new content automatically
+    // But we can add a mutation observer to log for debugging if needed
     const observer = new MutationObserver((mutations) => {
-      // Prevent recursive processing
-      if (isProcessing) return;
-      
-      isProcessing = true;
-      
-      try {
-        mutations.forEach((mutation) => {
-          mutation.addedNodes.forEach((node) => {
-            // Only process element nodes
-            if (node.nodeType === Node.ELEMENT_NODE) {
-              // Skip if it's already a spanish-sentence or contains spanish-sentence children
-              if (node.classList && node.classList.contains('spanish-sentence')) {
-                return;
-              }
-              // Skip if it's our translation popup
-              if (node.classList && node.classList.contains('translation-popup')) {
-                return;
-              }
-              // Skip script and style elements
-              if (node.tagName === 'SCRIPT' || node.tagName === 'STYLE') {
-                return;
-              }
-              processTextNodes(node);
-            } else if (node.nodeType === Node.TEXT_NODE) {
-              // Handle text nodes that are added directly
-              const parent = node.parentElement;
-              if (parent && 
-                  parent.tagName !== 'SCRIPT' && 
-                  parent.tagName !== 'STYLE' &&
-                  !parent.classList.contains('spanish-sentence') &&
-                  !parent.classList.contains('translation-popup')) {
-                // Only process if parent doesn't already have spanish-sentence children
-                if (!parent.querySelector('.spanish-sentence')) {
-                  wrapSentences(node);
-                }
-              }
-            }
-          });
-        });
-      } finally {
-        // Use setTimeout to ensure processing flag is reset after DOM updates
-        setTimeout(() => {
-          isProcessing = false;
-        }, 0);
-      }
+      // Event delegation already handles new content, so we don't need to process mutations
+      // This observer is here in case we need to add special handling in the future
     });
 
-    observer.observe(container, {
+    observer.observe(document.body, {
       childList: true,
       subtree: true
     });
@@ -374,4 +297,3 @@
   // Initialize when script loads
   init();
 })();
-
